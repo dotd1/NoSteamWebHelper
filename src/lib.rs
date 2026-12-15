@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, FALSE, HANDLE, HINSTANCE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    LRESULT, POINT, TRUE, WAIT_OBJECT_0, WPARAM,
+    LRESULT, POINT, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -33,6 +33,7 @@ use windows_sys::Win32::System::Registry::{
     RRF_RT_REG_DWORD, RegCloseKey, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW,
     RegSetKeyValueW,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateThread, ExitThread, GetCurrentProcessId, INFINITE, OpenProcess, OpenThread,
@@ -70,6 +71,11 @@ const STEAM_WEB_HELPER_EXE: &[u16] = wide!("steamwebhelper.exe");
 const VGUI_POPUP_WINDOW_CLASS: &[u16] = wide!("vguiPopupWindow");
 const SETTINGS_REGISTRY_KEY: &[u16] = wide!("SOFTWARE\\NoSteamWebHelper");
 const ENABLED_VALUE: &[u16] = wide!("Enabled");
+/// Seconds to wait after a game starts before suppressing the web helper
+/// (DWORD under `SETTINGS_REGISTRY_KEY`, 0 or missing = at once). Lets in-game
+/// web panels, such as the settings page of Deadlock's HUD++, load first.
+const DISABLE_DELAY_VALUE: &[u16] = wide!("DisableDelaySeconds");
+const MAX_DISABLE_DELAY_SECONDS: u32 = 3600;
 const TRAY_WINDOW_CLASS: &[u16] = wide!("NoSteamWebHelperTray");
 const TASKBAR_CREATED: &[u16] = wide!("TaskbarCreated");
 
@@ -394,6 +400,28 @@ fn load_enabled() -> bool {
     status != ERROR_SUCCESS || enabled != 0
 }
 
+/// Read on every pass, so a change applies to the next game without a restart.
+fn load_disable_delay_ms() -> u64 {
+    let mut seconds: u32 = 0;
+    let mut data_size = struct_size::<u32>();
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            SETTINGS_REGISTRY_KEY.as_ptr(),
+            DISABLE_DELAY_VALUE.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut seconds).cast(),
+            &raw mut data_size,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return 0;
+    }
+
+    u64::from(seconds.min(MAX_DISABLE_DELAY_SECONDS)) * 1000
+}
+
 fn save_enabled(enabled: bool) {
     let value = u32::from(enabled);
     unsafe {
@@ -477,6 +505,8 @@ unsafe extern "system" fn registry_monitor_thread_proc(parameter: *mut c_void) -
         saved_bytes: 0,
     };
     let mut notify_armed = false;
+    // When the current game was first seen, while its suppression is delayed.
+    let mut pending_since: Option<u64> = None;
 
     loop {
         // The notification is armed before each read so a change racing with
@@ -496,16 +526,34 @@ unsafe extern "system" fn registry_monitor_thread_proc(parameter: *mut c_void) -
         // The setting is read on every pass: unticking it mid-game wakes this
         // thread through REFRESH_EVENT and restores the web helper at once.
         let suppress = ENABLED.load(Ordering::Acquire) && is_app_running(key.0);
-        suppression.apply(suppress);
+        let mut timeout = INFINITE;
+        if !suppress {
+            pending_since = None;
+            suppression.apply(false);
+        } else if suppression.suspended {
+            suppression.apply(true);
+        } else {
+            // A game has started: suppress once the configured delay is over.
+            // A game closing within the delay clears pending_since above.
+            let delay = load_disable_delay_ms();
+            let now = unsafe { GetTickCount64() };
+            let elapsed = now.saturating_sub(*pending_since.get_or_insert(now));
+            if elapsed >= delay {
+                pending_since = None;
+                suppression.apply(true);
+            } else {
+                timeout = u32::try_from(delay - elapsed).unwrap_or(INFINITE - 1);
+            }
+        }
 
         let wait =
-            unsafe { WaitForMultipleObjects(wait_count, wait_handles.as_ptr(), FALSE, INFINITE) };
+            unsafe { WaitForMultipleObjects(wait_count, wait_handles.as_ptr(), FALSE, timeout) };
         if wait == WAIT_OBJECT_0 {
             // `event` is manual-reset: without ResetEvent the next wait returns
             // instantly and the loop spins.
             unsafe { ResetEvent(event.0) };
             notify_armed = false;
-        } else if wait != WAIT_OBJECT_0 + 2 {
+        } else if wait != WAIT_OBJECT_0 + 2 && wait != WAIT_TIMEOUT {
             break;
         }
     }

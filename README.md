@@ -1,48 +1,78 @@
-# NoSteamWebHelper
-A high-performance utility that disables Steam's CEF (Chromium Embedded Framework) / Steam WebHelper while gaming.
+# NoSteamWebHelper — delayed disable
 
-## Aim
-This program replaces Steam's removed `-no-browser` command-line parameter. It dynamically toggles the Steam WebHelper based on your activity to free up system resources without losing access to your library.
+A fork of [etil2jz/NoSteamWebHelper](https://github.com/etil2jz/NoSteamWebHelper) v7.0.0 (the Rust port).
+It adds one setting: **how long to wait after a game starts before Steam's web helper (CEF) is shut down.**
 
-- **Game running**: Steam WebHelper is disabled (processes terminated and suppressed).
-- **No game running**: Steam WebHelper is enabled (interface restored).
+## Why this fork exists
 
-## Key Features
-- **Ultra-Lightweight**: Written in `no_std` Rust with no C runtime. The resulting `umpdc.dll` is around 10 KB and imports nothing but `kernel32`, `user32`, `gdi32`, `advapi32` and `shell32`.
-- **Panic-Free by Construction**: Every panic path is optimized out of the release build, and CI checks the import table to keep it that way.
-- **Zero-Leak Architecture**:
-  - Handles and registry keys are closed by RAII guards, whichever way a thread exits.
-  - Atomic operations for thread-safe monitor initialization.
-  - `Toolhelp32` snapshots to find and terminate the whole WebHelper process tree.
-  - Asynchronous registry monitoring using Win32 Events to prevent UI/Hook freezes.
-- **Immutable Releases**: Automated CI/CD pipeline via GitHub Actions with cryptographic build provenance (SLSA).
+The upstream `umpdc.dll` suspends Steam's UI thread and terminates every `steamwebhelper.exe`
+the moment Steam reports a running game (`HKCU\Software\Valve\Steam\RunningAppID` turns non-zero).
+That frees memory, but anything in the game that renders a web page through Steam goes with it.
 
-## Usage
-1. Download the latest release from [GitHub Releases](https://github.com/etil2jz/NoSteamWebHelper/releases/latest).
-2. Place `umpdc.dll` in your Steam installation directory (same folder as `steam.exe`).
-3. Ensure Steam is fully closed, then launch Steam.
-4. The CEF will now toggle automatically when you launch/close a game.
+Deadlock's HUD++ / CompLock mod is one example: its in-game settings panel is a web page served through
+Steam's browser. With the upstream DLL the panel shows **"Not loaded"** ("page did not load"), and your
+saved panel settings never arrive, because the web helper is already gone when the game's menu first
+asks for the page.
 
-> [!TIP]
-> - Right-click the tray icon and untick **Toggle** to keep the WebHelper running during games; unticking it mid-game restores it at once. The choice is kept in `HKCU\Software\NoSteamWebHelper` across Steam restarts.
-> - Hover the tray icon to see how much RAM the suspended WebHelper is saving.
-> - Launch Steam with `-silent` to prevent the CEF from popping up unexpectedly when restored.
+## Why this version works
 
-## Build from Source
-The project targets `x86_64-pc-windows-gnullvm` and links with LLVM/Clang from **MSYS2**'s **CLANG64** environment.
+The DLL still does exactly what upstream does, just later:
 
-1. **Install Prerequisites**:
-   - [rustup](https://rustup.rs/): the toolchain, target and components pinned in `rust-toolchain.toml` are installed on first build. The build script runs on the host, so either install with `rustup-init --default-host x86_64-pc-windows-gnullvm`, or keep the default MSVC host and install the Visual Studio Build Tools for its linker.
-   - Clang, from an MSYS2 shell, with `C:\msys64\clang64\bin` added to `PATH`:
-     ```bash
-     pacman -Syu mingw-w64-clang-x86_64-clang
-     ```
+1. A game starts. Instead of suppressing at once, the monitor thread records the time and waits
+   `DisableDelaySeconds` (it sleeps on the same wait it already uses, so it still reacts to registry
+   changes and the tray toggle immediately).
+2. During that window the web helper keeps running, so in-game web pages load and read their saved
+   settings.
+3. When the delay is over, the web helper is suspended and terminated as upstream does, and stays that way
+   for the rest of the game.
+4. If the game exits during the delay, nothing is suppressed, and the timer starts over for the next game.
+   Unticking **Toggle** in the tray menu still restores the web helper at once, delay or not.
 
-2. **Compile**:
-   ```bash
-   cargo build --release
-   ```
-   The optimized `umpdc.dll` will be located in `target/x86_64-pc-windows-gnullvm/release/`.
+The delay is read each time a game is detected, so changing it takes effect on the next game without
+restarting Steam.
 
-## CI/CD
-This project uses GitHub Actions for automated builds. Every pull request is checked with `rustfmt` and `clippy`, and every tagged release (`v*`) triggers an optimized build and generates a **Verified Provenance Attestation**, ensuring the binary's integrity.
+## Setting the delay
+
+```powershell
+# seconds; 0 or missing = suppress at once (upstream behaviour); capped at 3600
+New-Item -Path 'HKCU:\Software\NoSteamWebHelper' -Force | Out-Null
+Set-ItemProperty -Path 'HKCU:\Software\NoSteamWebHelper' -Name DisableDelaySeconds -Type DWord -Value 300
+```
+
+300 seconds is enough for Deadlock to reach the main menu and for the CompLock panel to load and fetch
+its saved settings. Changes made in such a panel after the delay are kept for the session but cannot be
+saved, because the page behind them is gone. Change settings early, or raise the delay.
+
+## Install
+
+1. Download `umpdc.dll` from the latest successful run under **Actions → Build and Release**
+   (artifact `umpdc-dll`; you must be signed in to GitHub). No binary is committed to this repository:
+   every DLL comes from that workflow, built from the source you can read here.
+2. Close Steam completely, **including `gameoverlayui64.exe`**: the overlay sits in the Steam folder and
+   loads `umpdc.dll` too, so it keeps the old copy locked and running if it is left open.
+3. Put `umpdc.dll` next to `steam.exe`, keeping the old one as a backup (for example `umpdc.dll.bak`).
+4. Set `DisableDelaySeconds`, then start Steam.
+
+## Troubleshooting
+
+- **The panel still says "Not loaded".** Some process in the Steam folder kept the previous DLL loaded.
+  Close Steam, the overlay and the game, check that nothing in Task Manager still runs from the Steam
+  folder, replace the DLL, and start Steam again.
+- **The web helper is suppressed with no game running.** Steam can leave `RunningAppID` set after a game
+  exits; the DLL then treats the game as still running and suppresses once the delay is over. Restart
+  Steam, or set `RunningAppID` back to 0.
+
+## Building
+
+The **Build and Release** workflow builds the DLL on every push and pull request, runs `rustfmt`,
+`clippy` and the upstream import check, and uploads the DLL as an artifact. Tags still create releases,
+as upstream does.
+
+To build locally, follow the [upstream instructions](https://github.com/etil2jz/NoSteamWebHelper#build-from-source)
+(MSYS2 CLANG64 and `cargo build --release`). The change itself is `src/lib.rs` (the delay in the
+monitor loop and `load_disable_delay_ms`) and one `windows-sys` feature in `Cargo.toml`.
+
+## Credits and licence
+
+All of the original work is by [Aetopia](https://github.com/Aetopia) (the original NoSteamWebHelper),
+[veksha](https://github.com/veksha/NoSteamWebHelper) and [etil2jz](https://github.com/etil2jz) (the Rust port). GPL-3.0, as upstream; see `LICENSE`.
