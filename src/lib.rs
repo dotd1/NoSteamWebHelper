@@ -36,10 +36,11 @@ use windows_sys::Win32::System::Registry::{
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateThread, ExitThread, GetCurrentProcessId, INFINITE, OpenProcess, OpenThread,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, ResetEvent, ResumeThread, SetEvent, SuspendThread,
-    THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, TerminateProcess, WaitForMultipleObjects,
+    CreateEventW, CreateThread, ExitThread, GetCurrentProcess, GetCurrentProcessId, INFINITE,
+    OpenProcess, OpenThread, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, ResetEvent, ResumeThread, SetEvent,
+    SuspendThread, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, TerminateProcess,
+    WaitForMultipleObjects,
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Shell::{
@@ -68,6 +69,7 @@ macro_rules! wide {
 const STEAM_REGISTRY_KEY: &[u16] = wide!("SOFTWARE\\Valve\\Steam");
 const RUNNING_APP_ID_VALUE: &[u16] = wide!("RunningAppID");
 const STEAM_WEB_HELPER_EXE: &[u16] = wide!("steamwebhelper.exe");
+const STEAM_EXE: &[u16] = wide!("steam.exe");
 const VGUI_POPUP_WINDOW_CLASS: &[u16] = wide!("vguiPopupWindow");
 const SETTINGS_REGISTRY_KEY: &[u16] = wide!("SOFTWARE\\NoSteamWebHelper");
 const ENABLED_VALUE: &[u16] = wide!("Enabled");
@@ -198,6 +200,12 @@ fn private_working_set(process: HANDLE) -> usize {
 /// from a snapshot taken earlier: a helper exiting in between could hand the
 /// PID over to an unrelated process, which must not be killed in its place.
 fn is_steam_web_helper(process: HANDLE) -> bool {
+    has_image_name(process, STEAM_WEB_HELPER_EXE)
+}
+
+/// Compares the file name of a process's executable, case-insensitively, with
+/// a NUL-terminated name.
+fn has_image_name(process: HANDLE, name: &[u16]) -> bool {
     let mut path = [0u16; IMAGE_PATH_CAPACITY as usize];
     let mut length = IMAGE_PATH_CAPACITY;
     let queried = unsafe {
@@ -225,7 +233,7 @@ fn is_steam_web_helper(process: HANDLE) -> bool {
         CompareStringOrdinal(
             file_name.as_ptr(),
             file_name_length,
-            STEAM_WEB_HELPER_EXE.as_ptr(),
+            name.as_ptr(),
             -1,
             TRUE,
         )
@@ -992,6 +1000,16 @@ unsafe extern "system" fn tray_window_proc(
 }
 
 unsafe extern "system" fn main_thread_proc(parameter: *mut c_void) -> u32 {
+    // Every executable in the Steam folder loads umpdc.dll from there, the
+    // game overlay (gameoverlayui64.exe) included. Only Steam itself may run
+    // the monitor: elsewhere it would suspend the wrong process's thread (the
+    // overlay then hangs) and kill the web helper on its own schedule, and an
+    // overlay left running after Steam closes keeps doing so with whatever
+    // copy of the DLL it loaded.
+    if !has_image_name(unsafe { GetCurrentProcess() }, STEAM_EXE) {
+        return EXIT_SUCCESS;
+    }
+
     // Loaded before the hook is set, hence before any monitor thread reads it.
     ENABLED.store(load_enabled(), Ordering::Release);
 

@@ -31,6 +31,13 @@ The DLL still does exactly what upstream does, just later:
 The delay is read each time a game is detected, so changing it takes effect on the next game without
 restarting Steam.
 
+The DLL also runs **only inside `steam.exe`**. Every program in the Steam folder loads `umpdc.dll` from
+there, the game overlay (`gameoverlayui64.exe`) included. Upstream runs its monitor in all of them, so the
+overlay kept its own copy, which suspended the overlay's thread and killed the web helper on its own
+schedule. That copy kept running after Steam was restarted by a script that closes only `steam.exe` and
+`steamwebhelper.exe`, such as AveYo's Steam_min/Steam_lite. The web helper then died within seconds of
+the next game starting, whatever the delay.
+
 ## Setting the delay
 
 ```powershell
@@ -48,16 +55,16 @@ saved, because the page behind them is gone. Change settings early, or raise the
 1. Download `umpdc.dll` from the latest successful run under **Actions → Build and Release**
    (artifact `umpdc-dll`; you must be signed in to GitHub). No binary is committed to this repository:
    every DLL comes from that workflow, built from the source you can read here.
-2. Close Steam completely, **including `gameoverlayui64.exe`**: the overlay sits in the Steam folder and
-   loads `umpdc.dll` too, so it keeps the old copy locked and running if it is left open.
+2. Close Steam completely, **including `gameoverlayui64.exe`**: the overlay loads `umpdc.dll` too and
+   keeps the file locked while it runs.
 3. Put `umpdc.dll` next to `steam.exe`, keeping the old one as a backup (for example `umpdc.dll.bak`).
 4. Set `DisableDelaySeconds`, then start Steam.
 
 ## Troubleshooting
 
-- **The panel still says "Not loaded".** Some process in the Steam folder kept the previous DLL loaded.
-  Close Steam, the overlay and the game, check that nothing in Task Manager still runs from the Steam
-  folder, replace the DLL, and start Steam again.
+- **The panel still says "Not loaded".** An overlay from before the update may still run an older copy
+  of the DLL. Close Steam, the overlay and the game, check that nothing in Task Manager still runs from
+  the Steam folder, and start Steam again.
 - **The web helper is suppressed with no game running.** Steam can leave `RunningAppID` set after a game
   exits; the DLL then treats the game as still running and suppresses once the delay is over. Restart
   Steam, or set `RunningAppID` back to 0.
